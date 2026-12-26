@@ -13,6 +13,7 @@ import { Database } from "./database/database.js"
 import { SessionTable } from "./session/sql.js"
 import { freeze } from "immer"
 import { AISDKNative } from "./aisdk-native.js"
+import { ModelTeam } from "./plugin/model-team/coordinator.js"
 
 export const ID = Model.ID
 export type ID = typeof ID.Type
@@ -127,6 +128,8 @@ export const resolveRef = Effect.fn("Model.resolveRef")(function* (models: Inter
         : `Model "${ref.providerID}/${ref.id}" is not available. Use the models tool to see what is available.`,
     })
   }
+  if (ModelTeam.selected(ref))
+    return yield* new ResolveRefError({ reason: "Multi-Model is a top-level Plan/Build selection, not a subagent model." })
   if (ref.variant !== undefined && !model.variants.some((variant) => variant.id === ref.variant))
     return yield* new ResolveRefError({
       reason:
@@ -327,6 +330,14 @@ const layer = Layer.effect(
             if (model.enabled) other.set(model.type!, [...(other.get(model.type!) ?? []), model])
           }),
         )
+        // Reserve the local coordinator ID and expose it through the existing desktop model-list API.
+        // Build it only after all provider, workspace and free-model restrictions have taken effect.
+        const opencode = byProvider.get(Provider.ID.opencode)
+        opencode?.delete(ModelTeam.selectionID)
+        if (opencode) {
+          const team = ModelTeam.picker([...opencode.values()])
+          if (team) opencode.set(team.id, team)
+        }
         const all = Array.from(byProvider.values())
           .flatMap((models) => Array.from(models.values()))
           .sort((left, right) => right.time.released - left.time.released)
@@ -403,7 +414,7 @@ const layer = Layer.effect(
           .pipe(Effect.orDie)
         return (
           enabled(recent?.model ? { providerID: recent.model.providerID, modelID: recent.model.id } : undefined) ??
-          value.available.find(supportsText)
+          value.available.find((model) => !ModelTeam.selected(model) && supportsText(model))
         )
       }),
       small: Effect.fn("Model.small")(function* (providerID) {

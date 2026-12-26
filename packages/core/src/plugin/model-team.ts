@@ -33,7 +33,7 @@ export const Plugin = define({
   id: "opencode.model-team",
   effect: Effect.fn("ModelTeamPlugin")(function* (ctx) {
     // Maintain the upstream single-model path for users who explicitly disable team mode, and for any selected
-    // non-free provider/model. Never silently redirect a paid subscription or custom provider.
+    // ordinary model. Never silently redirect a paid subscription or custom provider.
     if (process.env.OPENCODE_DISABLE_MODEL_TEAM === "1") return
     const models = yield* Model.Service
     const sessions = yield* Session.Service
@@ -87,18 +87,29 @@ export const Plugin = define({
           return
         }
         const mode = modeOf(event.agent)
-        if (!mode || session.parentID !== undefined) {
+        if (!mode || session.parentID !== undefined || !ModelTeam.selected(session.model)) {
           delete event.tools[name]
           return
         }
         const available = yield* catalog()
-        if (!available.some((model) => model.id === event.model.id && model.providerID === event.model.providerID)) {
-          delete event.tools[name]
+        if (
+          available.length < 2 ||
+          !available.some((model) => model.id === event.model.id && model.providerID === event.model.providerID)
+        ) {
+          for (const tool of Object.keys(event.tools)) delete event.tools[tool]
+          event.options.toolChoice = { type: "none" }
+          event.system.push(
+            SystemPart.make(
+              "Multi-Model is unavailable. Do not simulate a team result; explain that at least two eligible free models and a free coordinator are required.",
+            ),
+          )
           return
         }
         const user = yield* latest(event.sessionID)
         if (!user) {
-          delete event.tools[name]
+          for (const tool of Object.keys(event.tools)) delete event.tools[tool]
+          event.options.toolChoice = { type: "none" }
+          event.system.push(SystemPart.make("Multi-Model requires a user request. Do not perform work or simulate a team result."))
           return
         }
         if (user.files?.length) {
@@ -193,26 +204,27 @@ export const Plugin = define({
             Effect.gen(function* () {
               const parent = yield* current(context.sessionID)
               const mode = modeOf(context.agent)
-              if (!parent || parent.parentID !== undefined || !mode)
+              if (!parent || parent.parentID !== undefined || !mode || !ModelTeam.selected(parent.model))
                 return yield* new ToolFailure({
                   message: "Team mode is available only in top-level Plan and Build sessions.",
                 })
               const caller = yield* sessions.message({ sessionID: parent.id, messageID: context.messageID })
               const available = yield* catalog()
               if (
+                available.length < 2 ||
                 !caller ||
                 caller.type !== "assistant" ||
                 !available.some((m) => m.id === caller.model.id && m.providerID === caller.model.providerID)
               )
                 return yield* new ToolFailure({
-                  message: "Choose an available free OpenCode chat model to use the model team.",
+                  message: "Multi-Model requires an available free OpenCode coordinator.",
                 })
               const user = yield* latest(parent.id)
               if (!user) return yield* new ToolFailure({ message: "No user request to coordinate." })
               if (user.files?.length)
                 return yield* new ToolFailure({
                   message:
-                    "Coordinated mode currently supports text requests and repository context. Attachments cannot be silently omitted; use a text description or disable team mode for this request.",
+                    "Coordinated mode currently supports text requests and repository context. Attachments cannot be silently omitted; use a text description or select an individual model for this request.",
                 })
               const key = keyFor(parent.id, user.id, mode)
               if (active.has(key))
@@ -317,6 +329,7 @@ export const Plugin = define({
                   const live = yield* current(parent.id)
                   if (
                     !live ||
+                    !ModelTeam.selected(live.model) ||
                     (yield* agents.select(live.agent)).id !== context.agent ||
                     (yield* latest(parent.id))?.id !== user.id
                   )

@@ -26,6 +26,7 @@ import { Provider } from "./provider.js"
 import { acceptsLiteLLMToken, isLiteLLMProvider } from "./oauth/litellm.js"
 import { foreignConnectionKeys, inheritedSettings, transcriptionEntrypoints } from "./model/inherit.js"
 import { ProviderPackages } from "./provider-packages.js"
+import { ModelTeam } from "./plugin/model-team/coordinator.js"
 
 export class VariantUnavailableError extends Schema.TaggedError<VariantUnavailableError>()(
   "SessionRunnerModel.VariantUnavailableError",
@@ -655,6 +656,13 @@ export const layer = Layer.effect(
       }
     })
     const load = Effect.fn("ModelResolver.resolveModel")(function* (selected: Info, variant?: VariantID) {
+      if (ModelTeam.selected(selected))
+        return yield* new ModelConfigurationError({
+          providerID: selected.providerID,
+          modelID: selected.id,
+          package: "local-coordinator",
+          detail: "Multi-Model must be resolved through a top-level Plan or Build session.",
+        })
       const { provider, credential, credentialID, runtimeInfo } = yield* prepare(selected, variant)
       // AI SDK packages read their own environment, so they keep their settings.
       const model = yield* fromCatalogModel(

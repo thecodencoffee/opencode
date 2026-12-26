@@ -95,6 +95,7 @@ describe("model-team built-in session integration", () => {
           const available = yield* Model.Service.use((models) => models.available()).pipe(
             Effect.provide(locations.get(location)),
           )
+          expect(available.find((m) => ModelTeam.selected(m))?.name).toBe("Multi-Model")
           const expected = ModelTeam.roster(available)
             .map((m) => String(m.id))
             .sort()
@@ -105,13 +106,14 @@ describe("model-team built-in session integration", () => {
             location,
             title: "Team fixture",
             agent: Agent.ID.make(mode),
-            model: Model.Ref.make({ providerID: Provider.ID.make("opencode"), id: Model.ID.make(ids[0]!) }),
+            model: Model.Ref.make({ providerID: Provider.ID.make("opencode"), id: ModelTeam.selectionID }),
           })
           const llm = yield* TestLLM.Test
           const participants = new Set<string>()
           const parentToolSets: string[][] = []
           let serial = 0
           yield* llm.serve((req) => {
+            expect(req.model.id).not.toBe(ModelTeam.selectionID)
             const system = JSON.stringify(req.system)
             const prompt = req.messages
               .filter((m) => m.role === "user")
@@ -147,6 +149,17 @@ describe("model-team built-in session integration", () => {
           const b = yield* Effect.promise(() => Bun.file(path.join(tmp.path, "b.ts")).exists())
           expect([a, b]).toEqual(mode === "plan" ? [false, false] : [true, true])
           if (mode === "build") expect(result).toContain('"exitCode": 0')
+          // Switching back to an individual free model must use the normal, single-model path.
+          yield* sessions.switchModel({
+            sessionID: parent.id,
+            model: Model.Ref.make({ providerID: Provider.ID.opencode, id: Model.ID.make(ids[0]!) }),
+          })
+          participants.clear()
+          parentToolSets.length = 0
+          yield* sessions.prompt({ sessionID: parent.id, text: "Reply with a short confirmation only" })
+          yield* sessions.wait(parent.id).pipe(Effect.timeout("30 seconds"))
+          expect(parentToolSets).toEqual([])
+          expect([...participants]).toEqual([])
         }),
       120_000,
     )

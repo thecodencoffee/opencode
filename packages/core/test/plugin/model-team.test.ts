@@ -100,6 +100,12 @@ describe("coordinated free model workflow", () => {
       enabled: true,
       cost: [{ input: zero, output: zero, cache: { read: zero, write: zero } }],
     }
+    const second = { ...item, id: Model.ID.make("second") }
+    expect(ModelTeam.picker([item])).toBeUndefined()
+    const selection = ModelTeam.picker([item, second])!
+    expect(selection.name).toBe("Multi-Model")
+    expect(ModelTeam.eligible(selection)).toBe(false)
+    expect(ModelTeam.picker([item, selection])).toBeUndefined()
     expect(
       ModelTeam.roster([
         item,

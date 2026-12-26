@@ -142,36 +142,31 @@ const layer = Layer.effect(
           kind: request.kind,
           model: ref,
         })).model
-        // Team coordination needs a model that accepts a named tool call. Some free models only accept auto
-        // tool choice. Keep every eligible model in the team roster, but use a compatible free model for the
-        // coordinator's outer request, without changing the user's saved model selection or charging a paid fallback.
-        const team =
-          process.env.OPENCODE_DISABLE_MODEL_TEAM !== "1" &&
-          request.kind === "primary" &&
-          session.parentID === undefined &&
-          ["plan", "build"].includes(request.agent) &&
-          ModelTeam.eligible(selected.info)
-        if (team) {
+        // Multi-Model is a virtual picker selection. Never send its ID to a hosted provider.
+        // Auxiliary title/compaction requests also stay on actual free models.
+        if (ModelTeam.selected(ref)) {
+          if (
+            !ModelTeam.enabled() ||
+            !ModelTeam.selected(session.model) ||
+            session.parentID !== undefined ||
+            ((request.kind === "primary" || request.kind === "generate") &&
+              !["plan", "build"].includes(request.agent))
+          )
+            return yield* new ModelUnavailableError({ providerID: ref.providerID, modelID: ref.id })
           const free = ModelTeam.roster(yield* available())
-          const ordered = [
-            ...free.filter((item) => item.id === model.id && item.providerID === model.providerID),
-            ...free.filter((item) => item.id !== model.id || item.providerID !== model.providerID),
-          ]
+          if (free.length < 2)
+            return yield* new ModelUnavailableError({ providerID: ref.providerID, modelID: ref.id })
           let implicit: Resolved | undefined
-          for (const item of ordered) {
-            const resolved = yield* resolver
-              .resolveModel(item, item.id === ref.id ? selected.variant : undefined)
-              .pipe(Effect.orElseSucceed(() => undefined))
+          for (const item of free) {
+            const resolved = yield* resolver.resolveModel(item).pipe(Effect.orElseSucceed(() => undefined))
             if (!resolved) continue
+            if (request.kind !== "primary") return resolved
             const choices = resolved.model.capabilities?.tools?.choice
             if (choices?.includes("tool")) return resolved
             if (choices === undefined) implicit ??= resolved
           }
           if (implicit) return implicit
-          return yield* new ModelUnavailableError({
-            providerID: ref.providerID,
-            modelID: Model.ID.make("free-team-coordinator"),
-          })
+          return yield* new ModelUnavailableError({ providerID: ref.providerID, modelID: ref.id })
         }
         if (model.providerID === ref.providerID && model.id === ref.id && model.variant === ref.variant)
           return yield* resolver.resolveModel(selected.info, selected.variant)

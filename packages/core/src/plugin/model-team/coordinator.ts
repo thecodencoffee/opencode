@@ -2,7 +2,8 @@ export * as ModelTeam from "./coordinator.js"
 
 import { Effect, Result, Schema, Semaphore } from "effect"
 import { Patch } from "@opencode/util/patch"
-import type { Model } from "@opencode/schema/model"
+import { Model } from "@opencode/schema/model"
+import { Provider } from "@opencode/schema/provider"
 
 export const MIN_ROUNDS = 3
 export const MAX_ROUNDS = 6
@@ -12,9 +13,32 @@ const MAX_TASKS = 24
 const MAX_PATCH_CHARS = 120_000
 const MAX_NOTE_CHARS = 12_000
 
+// This reserved catalog identity is a local coordinator selection, never a hosted API model.
+export const selectionID = Model.ID.make("multi-model")
+export const selected = (ref: Pick<Model.Ref, "providerID" | "id"> | undefined) =>
+  ref?.providerID === Provider.ID.opencode && ref.id === selectionID
+export const enabled = () => process.env.OPENCODE_DISABLE_MODEL_TEAM !== "1"
+
+export function picker(models: readonly Model.Info[]): Model.Info | undefined {
+  const members = roster(models)
+  if (!enabled() || members.length < 2) return undefined
+  return {
+    ...Model.Info.default(Provider.ID.opencode, selectionID),
+    name: "Multi-Model",
+    capabilities: { tools: true, input: ["text"], output: ["text"] },
+    cost: members[0]!.cost,
+    limit: {
+      context: Math.min(...members.map((m) => m.limit.context)),
+      output: Math.min(...members.map((m) => m.limit.output)),
+    },
+    time: { released: Math.max(...members.map((m) => m.time.released)) },
+  }
+}
+
 export function eligible(model: Model.Info) {
   return (
     model.providerID === "opencode" &&
+    !selected(model) &&
     (model.type === undefined || model.type === "chat") &&
     model.enabled &&
     model.status !== "deprecated" &&

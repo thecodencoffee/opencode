@@ -239,7 +239,8 @@ const layer = Layer.effect(
         session.parentID === undefined &&
         agent.id === Agent.defaultID &&
         policyModel &&
-        ModelTeam.eligible(policyModel)
+        ModelTeam.selected(session.model) &&
+        ModelTeam.selected(policyModel)
       )
         available.hidden.delete("patch")
       const delegate =
