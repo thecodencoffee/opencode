@@ -9,6 +9,7 @@ import { Agent } from "../../agent.js"
 import { Identity } from "../../identity.js"
 import { Integration } from "../../integration.js"
 import { ModelResolver } from "../../model-resolver.js"
+import { ModelTeam } from "../../plugin/model-team/coordinator.js"
 import { PluginHooks } from "../../plugin/hooks.js"
 import { Provider } from "../../provider.js"
 import { SessionSchema } from "../schema.js"
@@ -141,6 +142,37 @@ const layer = Layer.effect(
           kind: request.kind,
           model: ref,
         })).model
+        // Team coordination needs a model that accepts a named tool call. Some free models only accept auto
+        // tool choice. Keep every eligible model in the team roster, but use a compatible free model for the
+        // coordinator's outer request, without changing the user's saved model selection or charging a paid fallback.
+        const team =
+          process.env.OPENCODE_DISABLE_MODEL_TEAM !== "1" &&
+          request.kind === "primary" &&
+          session.parentID === undefined &&
+          ["plan", "build"].includes(request.agent) &&
+          ModelTeam.eligible(selected.info)
+        if (team) {
+          const free = ModelTeam.roster(yield* available())
+          const ordered = [
+            ...free.filter((item) => item.id === model.id && item.providerID === model.providerID),
+            ...free.filter((item) => item.id !== model.id || item.providerID !== model.providerID),
+          ]
+          let implicit: Resolved | undefined
+          for (const item of ordered) {
+            const resolved = yield* resolver
+              .resolveModel(item, item.id === ref.id ? selected.variant : undefined)
+              .pipe(Effect.orElseSucceed(() => undefined))
+            if (!resolved) continue
+            const choices = resolved.model.capabilities?.tools?.choice
+            if (choices?.includes("tool")) return resolved
+            if (choices === undefined) implicit ??= resolved
+          }
+          if (implicit) return implicit
+          return yield* new ModelUnavailableError({
+            providerID: ref.providerID,
+            modelID: Model.ID.make("free-team-coordinator"),
+          })
+        }
         if (model.providerID === ref.providerID && model.id === ref.id && model.variant === ref.variant)
           return yield* resolver.resolveModel(selected.info, selected.variant)
         // Same provider only: the model may be hidden from the picker, and its credentials and hooks stay the selection's.

@@ -33,6 +33,7 @@ import { ReferenceInstructions } from "../reference/instructions.js"
 import { SkillInstructions } from "../skill/instructions.js"
 import { Tool } from "../tool.js"
 import { modelTools } from "../tool/model-policy.js"
+import { ModelTeam } from "../plugin/model-team/coordinator.js"
 import { WebSearch } from "../websearch.js"
 import { SessionCwd } from "./cwd.js"
 import { SessionCwdInstructions } from "./cwd-instructions.js"
@@ -230,6 +231,17 @@ const layer = Layer.effect(
         ...(full && replFlag ? { repl: true, ...(session.parentID !== undefined ? { subagent: true } : {}) } : {}),
       }
       const available = modelTools({ model: policyModel, websearch: hasWebSearch, fullCodeMode: mode.full })
+      // The coordinator applies one reviewed patch format regardless of the selected free model's native edit
+      // preference. The usual edit permission still filters the registry, and the team context hook advertises
+      // only the coordinator to the model. Do not change the ordinary model-specific tool policy.
+      if (
+        process.env.OPENCODE_DISABLE_MODEL_TEAM !== "1" &&
+        session.parentID === undefined &&
+        agent.id === Agent.defaultID &&
+        policyModel &&
+        ModelTeam.eligible(policyModel)
+      )
+        available.hidden.delete("patch")
       const delegate =
         !Permission.Policy.isActionDenied(policy, "subagent") &&
         (yield* SubagentDepth.reached(session, store, config)) === undefined
