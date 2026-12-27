@@ -208,7 +208,12 @@ const reviewer =
   ". Approve only if no material issue remains. Every approval must contain concrete evidence; agreement without evidence is rejected."
 
 export const run = Effect.fn("ModelTeam.run")(function* (
-  input: { request: string; mode: "plan" | "build"; models: readonly string[] },
+  input: {
+    request: string
+    mode: "plan" | "build"
+    models: readonly string[]
+    modelKeys?: Readonly<Record<string, string>>
+  },
   ops: Operations,
 ) {
   const models = [...new Set(input.models)]
@@ -231,7 +236,8 @@ export const run = Effect.fn("ModelTeam.run")(function* (
     tests,
     reason,
   })
-  if (models.length < 2)
+  const identity = (participant: string) => input.modelKeys?.[participant] ?? participant
+  if (new Set(models.map(identity)).size < 2)
     return report(
       "blocked",
       "At least two distinct available free OpenCode models are required for independent review.",
@@ -331,10 +337,11 @@ export const run = Effect.fn("ModelTeam.run")(function* (
           Effect.gen(function* () {
             const authorIndex = selectedPlan.tasks.indexOf(task) % models.length
             const author = models[authorIndex]!
-            const inspectors = [
-              models[(authorIndex + 1) % models.length]!,
-              ...(models.length > 2 ? [models[(authorIndex + 2) % models.length]!] : []),
-            ]
+            const reviewers = [...models.slice(authorIndex + 1), ...models.slice(0, authorIndex)].filter(
+              (model) => identity(model) !== identity(author),
+            )
+            const inspectors = [...new Map(reviewers.map((model) => [identity(model), model])).values()].slice(0, 2)
+            if (!inspectors.length) return yield* fail("No reviewer backed by a different model is available")
             let critique = ""
             for (let attempt = 1; attempt <= MAX_PATCH_ATTEMPTS; attempt++) {
               const proposal = yield* consult(

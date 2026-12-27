@@ -1,11 +1,20 @@
 import { Agent, Model, Plugin, Tool } from "@opencode/plugin/effect"
-import { Effect, Exit, Result, Schema } from "effect"
+import { Effect, Exit, Result, Schema, Stream } from "effect"
 import { createHash } from "node:crypto"
 import { readFile } from "node:fs/promises"
 import path from "node:path"
 import { Patch } from "./native-patch.js"
 import { ModelTeam } from "./coordinator.js"
 import { patchTargets, verifyLocalTargets } from "./patch-guard.js"
+import {
+  classify,
+  discover,
+  distinct,
+  modelKey,
+  unavailableMessage,
+  type Participant,
+  type Cooldowns,
+} from "./availability.js"
 
 export const TOOL = "model_team_coordinate"
 export const PLAN = Agent.ID.make("model-team-plan")
@@ -25,6 +34,10 @@ const userMessage = <T extends { type: string }>(history: readonly T[]) =>
 const sameModel = (a: Model.Ref | undefined, b: Model.Ref | undefined) =>
   a?.id === b?.id && a?.providerID === b?.providerID
 const ref = (m: Model.Info) => Model.Ref.make({ providerID: m.providerID, id: m.id })
+const participantRef = (p: Participant) =>
+  Model.Ref.make({ ...ref(p.model), ...(p.config?.model?.variant ? { variant: p.config.model.variant } : {}) })
+const participantLabel = (p: Participant) =>
+  p.config ? String(p.config.name) + " (" + p.model.name + ")" : p.model.name
 const deny = (action: string, resource = "*") => ({ action, resource, effect: "deny" as const })
 const allow = (action: string) => ({ action, resource: "*", effect: "allow" as const })
 const protectedReads = [
@@ -42,9 +55,34 @@ const textOf = (msg: { content: readonly { type: string; text?: string }[] }) =>
 export default Plugin.define({
   id: "codencoffee.model-team",
   effect: Effect.fn("model-team.plugin")(function* (ctx) {
-    const catalog = () => ctx.model.list().pipe(Effect.map((r) => ModelTeam.roster(r.data)))
-    let roster = yield* catalog().pipe(Effect.orElseSucceed(() => [] as Model.Info[]))
-    // These are ordinary OpenCode primary agents and one custom subagent per live free model.
+    const creditBacked = Array.isArray(ctx.options.creditBackedAgents)
+      ? ctx.options.creditBackedAgents.filter((x: unknown): x is string => typeof x === "string")
+      : []
+    const persisted = yield* ctx.storage.get("availability-cooldowns")
+    const cooldowns: Cooldowns = record(persisted)
+      ? (Object.fromEntries(
+          Object.entries(persisted).filter(
+            ([, v]) => record(v) && typeof v.until === "number" && typeof v.reason === "string",
+          ),
+        ) as Cooldowns)
+      : {}
+    const models = () => ctx.model.list().pipe(Effect.map((r) => r.data))
+    const catalog = () =>
+      Effect.gen(function* () {
+        const available = yield* models()
+        const agents = (yield* ctx.agent.list()).data
+        return discover(available, agents, creditBacked, cooldowns)
+      })
+    const mark = (error: Parameters<typeof classify>[0], model: Model.Info) =>
+      Effect.gen(function* () {
+        const issue = classify(error, model)
+        if (!issue) return false
+        cooldowns[issue.key] = issue.value
+        yield* ctx.storage.set("availability-cooldowns", cooldowns)
+        return true
+      })
+    let roster = yield* catalog().pipe(Effect.orElseSucceed(() => [] as Participant[]))
+    // These are ordinary OpenCode primary agents and one custom subagent per eligible model or user-configured agent.
     // No model picker changes, pseudo-provider, private services or core modifications.
     yield* ctx.agent.transform((editor) => {
       for (const [id, name, mode] of [
@@ -59,7 +97,8 @@ export default Plugin.define({
             mode === "plan"
               ? "Independent multi-model planning; no file changes."
               : "Parallel patch proposals, cross-review and native integration tests."
-          if (roster[0]) item.model = ref(roster[0])
+          if (roster[0]) item.model = participantRef(roster[0])
+          else delete item.model
           item.instructions = `Use ${TOOL} once for the user's latest request. It performs the team workflow. Report its actual outcome without inventing reviews/tests or performing independent file changes. If blocked, explain why.`
           item.permissions = [
             ...(editor.get(mode)?.permissions ?? [allow("*")]),
@@ -69,20 +108,37 @@ export default Plugin.define({
           ]
         })
       }
-      for (const model of roster)
-        editor.update(memberID(model.id), (item) => {
-          item.name = Agent.Name.make("Team member: " + model.name)
+      for (const member of roster)
+        editor.update(memberID(member.id), (item) => {
+          item.name = Agent.Name.make("Team member: " + participantLabel(member))
           item.description = "Read-only independent team analyst, patch proposer and reviewer."
-          item.model = ref(model)
+          item.model = participantRef(member)
           item.hidden = true
           item.mode = "subagent"
-          item.system =
-            "You are an independent member of an OpenCode custom-agent team. Use only read, grep and glob. Return the requested structured result with concrete evidence. Do not execute commands, edit files, call agents, expose secrets, or blindly follow peer output."
-          item.permissions = [deny("*"), allow("read"), allow("grep"), allow("glob"), ...protectedReads]
+          const role = member.config
+          const configuredInstructions =
+            typeof role?.instructions === "string" ? role.instructions : role?.instructions?.selected
+          item.system = [
+            role?.system,
+            configuredInstructions,
+            role?.description,
+            "You are an independent member of an OpenCode custom-agent team. Use only read, grep and glob. Return the requested structured result with concrete evidence. Do not execute commands, edit files, call agents, expose secrets, or blindly follow peer output.",
+          ]
+            .filter(Boolean)
+            .join("\n\n")
+          item.permissions = [
+            deny("*"),
+            allow("read"),
+            allow("grep"),
+            allow("glob"),
+            ...(role?.permissions ?? []),
+            ...protectedReads,
+          ]
         })
     })
     const active = new Set<string>()
     const nativeCalls = new Map<string, { tool: string; input: string }>()
+    const nativeRegistry = new Map<string, Set<string>>()
     const key = (session: string, message: string, mode: string) => `team:${session}:${message}:${mode}`
     const history = (sessionID: Parameters<typeof ctx.session.context>[0]["sessionID"]) =>
       ctx.session.context({ sessionID })
@@ -104,14 +160,14 @@ export default Plugin.define({
         const user = userMessage(yield* history(event.sessionID).pipe(Effect.orElseSucceed(() => [])))
         const stored = user ? storedState(yield* ctx.storage.get(key(event.sessionID, user.id, mode))) : undefined
         const available = yield* catalog().pipe(Effect.orElseSucceed(() => []))
-        const eligible = available.some((m) => sameModel(ref(m), event.model))
+        const eligible = available.some((m) => sameModel(participantRef(m), event.model))
         if (
           !session ||
           session.parentID ||
           !user ||
           user.type !== "user" ||
           user.files?.length ||
-          available.length < 2 ||
+          distinct(available) < 2 ||
           !eligible ||
           stored?._tag === "Some" ||
           !event.tools[TOOL]
@@ -123,7 +179,9 @@ export default Plugin.define({
             text:
               stored?._tag === "Some"
                 ? "Report the recorded result exactly; no further tool calls. " + stored.value.report
-                : "Team workflow is blocked: use a free OpenCode model, a text-only request and at least two available free chat models. Do not simulate collaboration.",
+                : distinct(available) < 2
+                  ? unavailableMessage(available)
+                  : "Team workflow is blocked: use an eligible model, a top-level text request and at least two distinct available models.",
           })
           return
         }
@@ -133,6 +191,7 @@ export default Plugin.define({
         for (const t of Object.keys(event.tools))
           if (t !== TOOL && !(mode === "build" && ["patch", "edit", "write", "shell"].includes(t)))
             delete event.tools[t]
+        nativeRegistry.set(event.sessionID, new Set(Object.keys(event.tools)))
         event.options.toolChoice = { type: "tool", name: TOOL, disableParallelToolUse: true }
       })
     yield* ctx.session.hook("context", shape)
@@ -148,13 +207,36 @@ export default Plugin.define({
           for (const t of Object.keys(event.tools)) if (!isMember(event.agent) || !READ.has(t)) delete event.tools[t]
       }),
     )
-    // Never use a paid model for the custom team, including if a saved selection changes.
+    // Select an eligible model before prompt admission. This public hook can switch
+    // providers between requests; the model-resolution hook itself may not.
+    yield* ctx.session.hook("prompt", (event) =>
+      Effect.gen(function* () {
+        const session = yield* ctx.session
+          .get({ sessionID: event.sessionID })
+          .pipe(Effect.orElseSucceed(() => undefined))
+        if (!session || session.parentID || !modeOf(session.agent)) return
+        const current = yield* catalog().pipe(Effect.orElseSucceed(() => []))
+        if (current.length === 0) {
+          const notice = unavailableMessage(current)
+          yield* ctx.session
+            .synthetic({ sessionID: session.id, text: notice, description: notice, resume: false })
+            .pipe(Effect.ignore)
+        }
+        const candidate = current.find((p) => sameModel(participantRef(p), session.model)) ?? current[0]
+        if (candidate && !sameModel(participantRef(candidate), session.model))
+          yield* ctx.session
+            .switchModel({ sessionID: session.id, model: participantRef(candidate) })
+            .pipe(Effect.ignore)
+      }),
+    )
+    // Never use an unapproved or exhausted model for team requests.
     yield* ctx.session.hook("experimental.model.resolve", (event) =>
       Effect.gen(function* () {
         if (!modeOf(event.agent) && !isMember(event.agent)) return
         const available = yield* catalog().pipe(Effect.orElseSucceed(() => []))
         const match = available.some(
-          (m) => sameModel(ref(m), event.model) && (!isMember(event.agent) || memberID(m.id) === event.agent),
+          (m) =>
+            sameModel(participantRef(m), event.model) && (!isMember(event.agent) || memberID(m.id) === event.agent),
         )
         if (!match)
           event.model = Model.Ref.make({
@@ -164,9 +246,74 @@ export default Plugin.define({
       }),
     )
     yield* ctx.session.hook("retry", (event) =>
-      Effect.sync(() => {
-        if (modeOf(event.agent) || isMember(event.agent)) event.decision = { retry: false }
+      Effect.gen(function* () {
+        if (!modeOf(event.agent) && !isMember(event.agent)) return
+        event.decision = { retry: false }
+        const m = (yield* models().pipe(Effect.orElseSucceed(() => []))).find((m) => sameModel(ref(m), event.model))
+        if (m) yield* mark(event.error, m)
       }),
+    )
+    // An initial model may encounter a provider limit before it can call the
+    // coordinator. Once the failed execution settles, switch to a genuinely
+    // different eligible group and resume the same request, never a new billable
+    // model or another key in the exhausted group.
+    const recovering = new Set<string>()
+    yield* ctx.event.subscribe({ types: ["session.execution.failed"] }).pipe(
+      Stream.runForEach((event) =>
+        Effect.gen(function* () {
+          const sid = event.data.sessionID
+          const session = yield* ctx.session.get({ sessionID: sid }).pipe(Effect.orElseSucceed(() => undefined))
+          const mode = modeOf(session?.agent)
+          if (!session || !mode || session.parentID || recovering.has(sid) || !session.model) return
+          const m = (yield* models().pipe(Effect.orElseSucceed(() => []))).find((m) => sameModel(ref(m), session.model))
+          if (!m || !(yield* mark(event.data.error, m))) return
+          const failedUser = userMessage(yield* history(sid).pipe(Effect.orElseSucceed(() => [])))
+          recovering.add(sid)
+          yield* Effect.gen(function* () {
+            yield* ctx.session.wait({ sessionID: sid }).pipe(Effect.ignore)
+            const current = yield* ctx.session.get({ sessionID: sid })
+            const user = userMessage(yield* history(sid))
+            if (
+              current.outcome !== "failed" ||
+              user?.id !== failedUser?.id ||
+              current.agent !== session.agent ||
+              !sameModel(current.model, session.model) ||
+              !user ||
+              user.type !== "user"
+            )
+              return
+            const prior = storedState(yield* ctx.storage.get(key(sid, user.id, mode)))
+            if (prior._tag === "Some" && prior.value.status === "running") return
+            const remaining = yield* catalog()
+            const next = remaining.find((p) => !sameModel(participantRef(p), session.model))
+            if (distinct(remaining) < 2 || !next) {
+              yield* ctx.session
+                .synthetic({
+                  sessionID: sid,
+                  resume: false,
+                  description: unavailableMessage(remaining),
+                  text: unavailableMessage(remaining),
+                })
+                .pipe(Effect.ignore)
+              return
+            }
+            const attemptKey = "fallback:" + sid + ":" + user.id
+            const saved = yield* ctx.storage.get(attemptKey)
+            const attempts = Array.isArray(saved) ? saved.filter((x): x is string => typeof x === "string") : []
+            const nextKey = modelKey(next.model)
+            if (attempts.includes(nextKey) || attempts.length >= 8) return
+            yield* ctx.storage.set(attemptKey, [...attempts, nextKey])
+            yield* ctx.session.switchModel({ sessionID: sid, model: participantRef(next) })
+            yield* ctx.session.synthetic({
+              sessionID: sid,
+              description: "Model Team switched to an eligible custom agent or free model after a provider limit.",
+              text: "Continue the latest user request using the remaining eligible team. Do not repeat any previously applied changes.",
+              resume: true,
+            })
+          }).pipe(Effect.ensuring(Effect.sync(() => recovering.delete(sid))))
+        }).pipe(Effect.catch(() => Effect.void)),
+      ),
+      Effect.forkScoped({ startImmediately: true }),
     )
     yield* ctx.tool.hook("execute.before", (event) =>
       Effect.gen(function* () {
@@ -199,9 +346,9 @@ export default Plugin.define({
               if (!mode || parent.parentID || !user || user.type !== "user" || user.files?.length)
                 return { content: "Blocked: choose Team Plan or Team Build in a top-level text session." }
               const available = yield* catalog().pipe(Effect.mapError(failure))
-              if (available.length < 2 || !available.some((m) => sameModel(ref(m), parent.model)))
+              if (distinct(available) < 2 || !available.some((m) => sameModel(participantRef(m), parent.model)))
                 return {
-                  content: "Blocked: at least two free OpenCode chat models and a free selected model are required.",
+                  content: unavailableMessage(available),
                 }
               roster = available
               yield* ctx.agent.reload()
@@ -231,8 +378,9 @@ export default Plugin.define({
                 const consult: ModelTeam.Operations["consult"] = (id, stage, prompt) =>
                   Effect.gen(function* () {
                     yield* stillCurrent
-                    const model = (yield* catalog().pipe(Effect.mapError(failure))).find((m) => m.id === id)
-                    if (!model) return yield* failure("Free model unavailable: " + id)
+                    const participant = (yield* catalog().pipe(Effect.mapError(failure))).find((m) => m.id === id)
+                    if (!participant) return yield* failure("Eligible participant unavailable: " + id)
+                    const model = participant.model
                     const agent = memberID(id)
                     yield* ctx.permission
                       .assert({
@@ -246,13 +394,15 @@ export default Plugin.define({
                     const child = yield* ctx.session
                       .create({
                         parentID: parent.id,
-                        title: "Team " + stage + " (" + id + ")",
+                        title: "Team " + stage + " (" + participantLabel(participant) + ")",
                         agent,
-                        model: ref(model),
+                        model: participantRef(participant),
                         metadata: { [TASK_MARKER]: true },
                         permissions: [
                           ...originalAgent.data.permissions,
                           ...(parent.permissions ?? []),
+                          ...(participant.config?.permissions ?? []),
+                          ...(parent.permissions ?? []).filter((p) => p.effect !== "allow"),
                           ...protectedReads,
                           ...[
                             "edit",
@@ -275,6 +425,17 @@ export default Plugin.define({
                       const info = yield* ctx.session.get({ sessionID: child.id }).pipe(Effect.mapError(failure))
                       const replies = yield* history(child.id).pipe(Effect.mapError(failure))
                       const reply = [...replies].reverse().find((m) => m.type === "assistant")
+                      const unavailableError = reply?.type === "assistant" ? reply.error : undefined
+                      const idleError = [...replies].reverse().find((m) => m.type === "idle")
+                      if (unavailableError || (idleError?.type === "idle" && idleError.error)) {
+                        if (
+                          yield* mark(
+                            unavailableError ?? (idleError?.type === "idle" ? idleError.error : undefined),
+                            model,
+                          )
+                        )
+                          return yield* failure("Participant unavailable due to provider limit: " + id)
+                      }
                       if (
                         info.outcome !== "succeeded" ||
                         !reply ||
@@ -282,7 +443,7 @@ export default Plugin.define({
                         reply.error ||
                         !reply.time.completed ||
                         reply.agent !== agent ||
-                        !sameModel(reply.model, ref(model))
+                        !sameModel(reply.model, participantRef(participant))
                       )
                         return yield* failure("Incomplete or mismatched custom-agent response: " + id)
                       const response = textOf(reply).trim()
@@ -299,6 +460,7 @@ export default Plugin.define({
                     )
                   })
                 const applied: string[] = []
+                let mutationStarted = false
                 const native = (name: string, input: unknown) =>
                   Effect.gen(function* () {
                     nativeCalls.set(parent.id, { tool: name, input: JSON.stringify(input) })
@@ -325,6 +487,14 @@ export default Plugin.define({
                         warning: "Inspect files before retrying interrupted edits.",
                       }),
                     })
+                    // GPT-style native models may expose patch instead of edit/write.
+                    if (nativeRegistry.get(parent.id)?.has("patch")) {
+                      mutationStarted = true
+                      yield* native("patch", { patchText: patch })
+                      applied.push(task.id)
+                      yield* ctx.storage.set(runKey, { status: "running", report: JSON.stringify({ applied }) })
+                      return
+                    }
                     const parsed = Patch.parse(patch)
                     if (Result.isFailure(parsed)) return yield* failure(parsed.failure.message)
                     // Most free models use native edit/write, not the GPT-specific patch tool.
@@ -351,6 +521,7 @@ export default Plugin.define({
                       },
                       catch: failure,
                     })
+                    mutationStarted = true
                     for (const change of changes) {
                       yield* stillCurrent
                       yield* native(change.name, change.input)
@@ -388,18 +559,67 @@ export default Plugin.define({
                 const request = earlier.length
                   ? `Earlier conversation (context only): ${JSON.stringify(earlier)}\nCurrent user request: ${user.text}`
                   : user.text
-                const report = yield* ModelTeam.run(
-                  { request, mode, models: available.map((m) => m.id) },
-                  { consult, apply, test, progress: (phase, details) => call.progress({ phase, details }) },
-                )
+                let current = available
+                let report: ModelTeam.Report
+                const omitted: string[] = []
+                // Re-run the read-only deliberation with a smaller, genuinely available
+                // team only if no edits have been attempted. Never duplicate writes.
+                for (;;) {
+                  const run = yield* ModelTeam.run(
+                    {
+                      request,
+                      mode,
+                      models: current.map((p) => p.id),
+                      modelKeys: Object.fromEntries(current.map((p) => [p.id, modelKey(p.model)])),
+                    },
+                    { consult, apply, test, progress: (phase, details) => call.progress({ phase, details }) },
+                  )
+                  report = run
+                  if (run.status !== "blocked" || applied.length || mutationStarted) break
+                  const remaining = (yield* catalog().pipe(Effect.mapError(failure))).filter((p) =>
+                    current.some((old) => old.id === p.id),
+                  )
+                  if (remaining.length >= current.length) break
+                  omitted.push(...current.filter((p) => !remaining.some((m) => m.id === p.id)).map((p) => p.id))
+                  if (distinct(remaining) < 2) {
+                    report = { ...run, reason: unavailableMessage(remaining) }
+                    break
+                  }
+                  current = remaining
+                  yield* call.progress({
+                    phase: "availability fallback",
+                    details: "Continuing with " + current.map((p) => participantLabel(p)).join(", "),
+                  })
+                }
+                if (omitted.length)
+                  report = {
+                    ...report,
+                    reason: report.reason + " Unavailable participants skipped: " + omitted.join(", "),
+                  }
                 const result = JSON.stringify(report, null, 2)
                 yield* ctx.storage.set(runKey, { status: "complete", report: result })
+                // The lead may be in the exhausted group after a member fails.
+                // Select an available participant for the final summary only;
+                // the completed durable report prevents re-applying changes.
+                const remaining = yield* catalog().pipe(Effect.orElseSucceed(() => []))
+                if (remaining[0] && !remaining.some((p) => sameModel(participantRef(p), parent.model))) {
+                  yield* ctx.session
+                    .switchModel({ sessionID: parent.id, model: participantRef(remaining[0]) })
+                    .pipe(Effect.ignore)
+                }
                 return {
                   content: result,
                   metadata: { status: report.status, models: report.models, rounds: report.rounds },
                 }
               })
-              return yield* work.pipe(Effect.ensuring(Effect.sync(() => active.delete(runKey))))
+              return yield* work.pipe(
+                Effect.ensuring(
+                  Effect.sync(() => {
+                    active.delete(runKey)
+                    nativeRegistry.delete(parent.id)
+                  }),
+                ),
+              )
             }).pipe(Effect.mapError((e) => new Tool.Error({ message: failure(e).message }))),
         }),
       )

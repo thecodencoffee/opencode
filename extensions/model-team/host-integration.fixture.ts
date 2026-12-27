@@ -4,7 +4,7 @@ import { describe, expect } from "bun:test"
 import path from "path"
 import { mkdir, copyFile } from "node:fs/promises"
 import { Effect, Layer } from "effect"
-import { Message } from "@opencode/ai/effect"
+import { AIError, Message } from "@opencode/ai/effect"
 import { TestLLM } from "@opencode/ai/testing"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { LayerNodePlatform } from "@opencode/core/effect/app-node-platform"
@@ -67,17 +67,27 @@ const memberResult = (prompt: string) => {
 }
 
 describe("standalone custom-agent team integration", () => {
-  for (const scenario of ["plan", "build", "plan-all", "build-update"] as const)
+  for (const scenario of [
+    "plan",
+    "build",
+    "plan-all",
+    "build-update",
+    "outer-fallback",
+    "member-fallback",
+    "custom-fallback",
+    "lead-fallback",
+    "all-fallback",
+  ] as const)
     it.live(
       `coordinates real native child sessions in ${scenario} mode`,
       () =>
         Effect.gen(function* () {
-          const mode = scenario === "plan-all" ? "plan" : scenario === "build-update" ? "build" : scenario
+          const mode = scenario.startsWith("build") ? "build" : "plan"
           const tmp = yield* tmpdirScoped()
           yield* Effect.promise(async () => {
             const dest = path.join(tmp.path, ".opencode/plugins/model-team")
             await mkdir(dest, { recursive: true })
-            for (const file of ["index.ts", "coordinator.ts", "patch-guard.ts", "native-patch.ts"])
+            for (const file of ["index.ts", "coordinator.ts", "patch-guard.ts", "native-patch.ts", "availability.ts"])
               await copyFile(
                 path.resolve(import.meta.dir, "../../../../extensions/model-team", file),
                 path.join(dest, file),
@@ -91,6 +101,37 @@ describe("standalone custom-agent team integration", () => {
           )
           if (scenario === "build-update")
             yield* Effect.promise(() => Bun.write(path.join(tmp.path, "a.ts"), "export const value = 0\n"))
+          if (scenario.includes("fallback"))
+            yield* Effect.promise(() =>
+              Bun.write(
+                path.join(tmp.path, "opencode.json"),
+                JSON.stringify({
+                  providers: {
+                    "fixture-local": {
+                      name: "Fixture local models",
+                      package: "@opencode/ai/providers/openai-compatible",
+                      settings: { baseURL: "http://127.0.0.1:9/v1", apiKey: "test-only" },
+                      models: {
+                        "local-one": {
+                          cost: { input: 0, output: 0 },
+                          capabilities: { tools: true, input: ["text"], output: ["text"] },
+                          limit: { context: 32000, output: 8192 },
+                        },
+                        "local-two": {
+                          cost: { input: 0, output: 0 },
+                          capabilities: { tools: true, input: ["text"], output: ["text"] },
+                          limit: { context: 32000, output: 8192 },
+                        },
+                      },
+                    },
+                  },
+                  agents: {
+                    architect: { mode: "subagent", model: "fixture-local/local-one", system: "Fixture architect role" },
+                    reviewer: { mode: "subagent", model: "fixture-local/local-two", system: "Fixture reviewer role" },
+                  },
+                }),
+              ),
+            )
           const location = Location.Ref.make({ directory: AbsolutePath.make(tmp.path) })
           const locations = yield* LocationServiceMap.Service
           yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(locations.get(location)))
@@ -119,19 +160,41 @@ describe("standalone custom-agent team integration", () => {
             location,
             title: "Team fixture",
             agent: mode === "plan" ? PLAN : BUILD,
-            model: Model.Ref.make({ providerID: Provider.ID.make("opencode"), id: Model.ID.make(ids[0]!) }),
+            model:
+              scenario === "member-fallback"
+                ? Model.Ref.make({ providerID: Provider.ID.make("fixture-local"), id: Model.ID.make("local-one") })
+                : Model.Ref.make({ providerID: Provider.ID.make("opencode"), id: Model.ID.make(ids[0]!) }),
           })
           const llm = yield* TestLLM.Test
           const participants = new Set<string>()
           const parentToolSets: string[][] = []
           let serial = 0
+          let quotaCalls = 0
           yield* llm.serve((req) => {
             const system = JSON.stringify(req.system)
             const prompt = req.messages
               .filter((m) => m.role === "user")
               .map((m) => Message.text(m))
               .join("\n")
-            if (system.includes("independent member of an OpenCode custom-agent team")) {
+            const member = system.includes("independent member of an OpenCode custom-agent team")
+            const coordinator = req.tools.some((t) => t.name === TOOL)
+            const limited =
+              (scenario === "outer-fallback" && ids.includes(req.model.id) && coordinator) ||
+              ((scenario === "member-fallback" || scenario === "lead-fallback" || scenario === "all-fallback") &&
+                ids.includes(req.model.id) &&
+                member) ||
+              ((scenario === "custom-fallback" || scenario === "all-fallback") &&
+                req.model.id.startsWith("local-") &&
+                member)
+            if (limited) {
+              quotaCalls++
+              return TestLLM.failAfter(
+                new AIError({
+                  reason: new AIError.RateLimit({ message: "Fixture provider quota exhausted", retryAfterMs: 300_000 }),
+                }),
+              )
+            }
+            if (member) {
               participants.add(req.model.id)
               expect(req.tools.every((t) => ["read", "grep", "glob"].includes(t.name))).toBe(true)
               let output = memberResult(prompt)
@@ -156,6 +219,23 @@ describe("standalone custom-agent team integration", () => {
           })
           yield* sessions.prompt({ sessionID: parent.id, text: "Create two files and test the exports" })
           yield* sessions.wait(parent.id).pipe(Effect.timeout("90 seconds"))
+          if (scenario === "outer-fallback") {
+            for (let i = 0; i < 200; i++) {
+              const current = yield* sessions.get(parent.id)
+              const hist = yield* sessions.messages({ sessionID: parent.id, order: "asc" })
+              if (
+                current.outcome === "succeeded" &&
+                hist.some(
+                  (m) =>
+                    m.type === "assistant" &&
+                    m.content.some((p) => p.type === "tool" && p.name === TOOL && p.state.status === "completed"),
+                )
+              )
+                break
+              yield* Effect.sleep("100 millis")
+            }
+            yield* sessions.wait(parent.id).pipe(Effect.timeout("90 seconds"))
+          }
           const history = yield* sessions.messages({ sessionID: parent.id, order: "asc" })
 
           const tool = history
@@ -167,11 +247,24 @@ describe("standalone custom-agent team integration", () => {
             .filter((p) => p.type === "text")
             .map((p) => p.text)
             .join("\n")
+          if (scenario === "all-fallback") {
+            expect(result).toContain('"status": "blocked"')
+            expect(result).toContain("No eligible free OpenCode or authorized custom agents")
+            expect(quotaCalls).toBeGreaterThan(0)
+            expect(yield* Effect.promise(() => Bun.file(path.join(tmp.path, "a.ts")).exists())).toBe(false)
+            return
+          }
           expect(result).toContain(mode === "plan" ? "verified-plan" : "verified-build")
-          expect(parentToolSets.map((v) => v.sort())).toEqual([
+          expect(parentToolSets.at(-1)?.sort()).toEqual(
             mode === "plan" ? [TOOL] : [TOOL, "edit", "write", "shell"].sort(),
-          ])
-          expect([...participants].sort()).toEqual(expected)
+          )
+          if (scenario.includes("fallback")) {
+            expect(quotaCalls).toBeGreaterThan(0)
+            expect([...participants].sort()).toContain(scenario === "custom-fallback" ? ids[0] : "local-one")
+            if (scenario !== "custom-fallback") expect([...participants]).toContain("local-two")
+            if (scenario === "outer-fallback" || scenario === "lead-fallback")
+              expect((yield* sessions.get(parent.id)).model?.providerID).toBe("fixture-local")
+          } else expect([...participants].sort()).toEqual(expected)
           const a = yield* Effect.promise(() => Bun.file(path.join(tmp.path, "a.ts")).exists())
           const b = yield* Effect.promise(() => Bun.file(path.join(tmp.path, "b.ts")).exists())
           expect([a, b]).toEqual(mode === "plan" ? [false, false] : [true, true])
